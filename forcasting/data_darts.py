@@ -4,7 +4,8 @@ data_darts.py
 - Load CSVs with auto-detected time/value columns
 - Align by exact timestamp intersection (NO resampling)
 - Optional small-gap interpolation
-- Build Darts TimeSeries for target (flow) and past covariates (rain + rolling sums)
+- Regularize timestamps to a strict grid before Darts (snap + full reindex)
+- Build Darts TimeSeries (target + past covariates) from the regularized data
 - Time-based train/val/test split
 """
 
@@ -68,60 +69,168 @@ def load_series(path: str, time_col: Optional[str], value_col: Optional[str]) ->
 
 # ---------- align by intersection (no resample) ----------
 
-def align_by_intersection(series_map: Dict[str, pd.Series], interpolate=True, limit=4, method="time") -> pd.DataFrame:
+def align_by_intersection(series_map: Dict[str, pd.Series],
+                          interpolate: bool = True,
+                          limit: int = 4,
+                          method: str = "time") -> pd.DataFrame:
+    """
+    Align multiple series on their exact common timestamps (no resampling).
+    Optionally interpolate small gaps; DO NOT drop remaining NaNs.
+    """
     idx = None
     for s in series_map.values():
         idx = s.index if idx is None else idx.intersection(s.index)
     if idx is None or len(idx) == 0:
         raise ValueError("No overlapping timestamps between input series.")
     idx = idx.sort_values()
-    cols = []
-    for name, s in series_map.items():
-        cols.append(s.reindex(idx).rename(name))
+    cols = [s.reindex(idx).rename(name) for name, s in series_map.items()]
     df = pd.concat(cols, axis=1)
+
     if interpolate and len(df) > 0:
         try:
             df = df.interpolate(method=method, limit=limit)
         except Exception:
             df = df.interpolate(limit=limit)
+
+    df = df.sort_index()
+    df.index.name = "time"
     return df
 
 
-# ---------- feature engineering ----------
+# ---------- regularize to a strict grid ----------
 
-def add_covariates(df: pd.DataFrame, rain_col: str, roll_windows: List[int]) -> pd.DataFrame:
+# ---------- regularize to a strict grid ----------
+def regularize_to_freq(
+    df: pd.DataFrame,
+    freq: str = "15min",
+    snap_tolerance: str | None = "8min",
+) -> pd.DataFrame:
     """
-    Build extra covariate columns (e.g., rolling rainfall sums).
-    NOTE: We do NOT add flow lags as separate series here; Darts models naturally use target history.
+    Snap timestamps to the nearest grid (freq), drop rows that are farther than
+    snap_tolerance from their rounded tick, deduplicate, and reindex to a full
+    regular range. Returns a DataFrame whose DateTimeIndex is strictly regular.
     """
+    if not isinstance(df.index, pd.DatetimeIndex):
+        raise ValueError("regularize_to_freq expects a DataTimeIndex.")
+
+    # --- parse freq / tolerance robustly ---
+    try:
+        freq_td = pd.to_timedelta(freq)
+    except Exception as e:
+        raise ValueError(f"Could not parse freq='{freq}' as timedelta") from e
+
+    if snap_tolerance is None:
+        tol_td = freq_td / 2
+    else:
+        try:
+            tol_td = pd.to_timedelta(snap_tolerance)
+        except Exception as e:
+            raise ValueError(f"Could not parse snap_tolerance='{snap_tolerance}'") from e
+
+    if tol_td > freq_td:
+        raise ValueError(f"snap_tolerance ({tol_td}) must be <= freq ({freq_td}).")
+
     out = df.copy()
-    for w in roll_windows:
-        out[f"{rain_col}_rollsum{w}"] = out[rain_col].rolling(w, min_periods=max(1, w//2)).sum()
+
+    # --- remove tz & sort ---
+    idx = out.index
+    if getattr(idx, "tz", None) is not None:
+        try:
+            idx = idx.tz_convert(None)
+        except Exception:
+            idx = idx.tz_localize(None)
+    out.index = idx
+    out = out.sort_index()
+
+    if out.empty:
+        raise ValueError("No rows to regularize (empty DataFrame).")
+
+    # --- round to nearest tick ---
+    rounded = out.index.round(freq)
+
+    # --- compute absolute deviation from rounded tick; make sure index matches out.index ---
+    # IMPORTANT: build Series with explicit index to avoid unalignable mask
+    delta = pd.Series((rounded - out.index), index=out.index).abs()
+
+    # --- build mask on the SAME index as out ---
+    keep = delta <= tol_td
+    kept = int(keep.sum())
+    dropped = int((~keep).sum())
+
+    if kept == 0:
+        raise ValueError(
+            "After snapping, no timestamps were within tolerance. "
+            f"Try increasing --snap_tolerance (currently {tol_td}) or verify --ts_freq."
+        )
+
+    # --- filter using the aligned boolean mask ---
+    out = out.loc[keep].copy()
+    rounded_kept = rounded[keep]
+
+    # --- apply rounded stamps & drop duplicates caused by collisions after rounding ---
+    out.index = rounded_kept
+    before_dups = len(out)
+    out = out[~out.index.duplicated(keep="first")]
+    deduped = before_dups - len(out)
+
+    # --- build full regular grid and reindex (introduces NaNs for true gaps) ---
+    full_idx = pd.date_range(start=out.index.min(), end=out.index.max(), freq=freq)
+    out = out.reindex(full_idx)
+    out.index.name = "time"
+
+    # (Optional) small debug print — comment out if you prefer silence
+    # print(f"[regularize_to_freq] kept={kept}, dropped_offgrid={dropped}, deduped_after_round={deduped}, "
+    #       f"final_len={len(out)}, freq={freq}, tol={tol_td}")
+
     return out
 
 
-# ---------- build Darts TimeSeries ----------
 
-def to_darts_series(df: pd.DataFrame, target_col: str, covar_cols: List[str]) -> Tuple[TimeSeries, TimeSeries]:
+# ---------- feature engineering: covariates ----------
+
+def add_covariates(df: pd.DataFrame, rain_col: str, roll_windows: List[int]) -> pd.DataFrame:
     """
-    Convert to Darts TimeSeries:
-      - target series (flow)
-      - multivariate past_covariates (rain + roll sums)
+    Add covariate columns derived from rainfall:
+      - rolling rainfall sums over windows given in `roll_windows` (in steps)
+    NOTE: We do NOT add flow lags here; Darts models consume target history internally.
     """
-    # target
+    out = df.copy()
+    for w in roll_windows:
+        out[f"{rain_col}_rollsum{w}"] = out[rain_col].rolling(
+            w, min_periods=max(1, w // 2)
+        ).sum()
+    return out
+
+
+# ---------- build Darts TimeSeries (no filling here) ----------
+
+def to_darts_series(
+    df: pd.DataFrame,
+    target_col: str,
+    covar_cols: List[str],
+    freq: str = "15min",
+) -> Tuple[TimeSeries, TimeSeries]:
+    """
+    Build Darts TimeSeries from a DataFrame that has already been regularized to `freq`.
+    We do NOT ask Darts to fill; the index is already perfectly regular.
+    """
+    df2 = df.sort_index()
+    df2.index.name = "time"
+    frame = df2.reset_index()
+
     ts_y = TimeSeries.from_dataframe(
-        df.reset_index().rename(columns={"index": "time"}) if isinstance(df.index, pd.DatetimeIndex) else df,
-        time_col=df.index.name or "time",
+        frame,
+        time_col="time",
         value_cols=target_col,
-        fill_missing_dates=False
+        fill_missing_dates=False,  # already regularized
+        freq=freq,
     )
-
-    # covariates (may be multivariate)
     ts_x = TimeSeries.from_dataframe(
-        df.reset_index().rename(columns={"index": "time"}) if isinstance(df.index, pd.DatetimeIndex) else df,
-        time_col=df.index.name or "time",
+        frame,
+        time_col="time",
         value_cols=covar_cols,
-        fill_missing_dates=False
+        fill_missing_dates=False,  # already regularized
+        freq=freq,
     )
     return ts_y, ts_x
 
