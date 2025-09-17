@@ -1,0 +1,7 @@
+Alignment: intersection (no resampling)
+Interpolation: ON; limit_steps=4; method=time
+Outputs:
+- ccf_summary.csv
+- event_summary.csv
+- arx_summary.csv
+Plots saved alongside these CSVs.

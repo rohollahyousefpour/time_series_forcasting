@@ -1,0 +1,4 @@
+pair,best_lag_steps,best_lag_minutes,best_lag_hours,ccf_at_best,ci_approx,N_used,plot
+U→M,-36,-540,-9.0,0.0840188307847446,0.006987755417197654,78675,out/ccf_UtoM.png
+M→D,0,0,0.0,1.0,0.006987755417197654,78675,out/ccf_MtoD.png
+U→D,-36,-540,-9.0,0.0840188307847446,0.006987755417197654,78675,out/ccf_UtoD.png

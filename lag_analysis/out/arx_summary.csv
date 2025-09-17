@@ -1,0 +1,4 @@
+pair,best_lag_steps,best_lag_minutes,best_lag_hours,plot
+U→M,23,345,5.75,out/arx_ir_UtoM.png
+M→D,0,0,0.0,out/arx_ir_MtoD.png
+U→D,23,345,5.75,out/arx_ir_UtoD.png
